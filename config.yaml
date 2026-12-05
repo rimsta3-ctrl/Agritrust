@@ -102,16 +102,31 @@ features:
   long_window: 3h
   corr_window: 2h
 
+  # v2 (professors' feedback, Dec 2026): use the neighbouring sensors better.
+  # Virtual sensor: each sensor is predicted from its k most similar sensors (median of their
+  # predictions); the gap is standardised per sensor and per 3-hour slot of the day.
+  neighbours: {enabled: true, k: 5, hour_bucket: 3}
+  # Dew point (from temperature + humidity) gets its own virtual sensor: water vapour is nearly
+  # uniform in a well-mixed greenhouse, so it is the sharpest clue (any attack on T or RH breaks it).
+  dewpoint: true
+  per_sensor_scaling: false            # tested in the ablation: lowered the autoencoder, not kept
+
+  # Unsupervised models only see features whose name contains one of these patterns (compact set:
+  # virtual-sensor gaps + own dynamics). Radio and time-of-day features carried no signal for the
+  # simulated attacks and only added noise. Supervised models and the z-score rule keep all features.
+  unsupervised_features: [_nres, _ndiff, _flat, _std_s, _diff]
+
 # -----------------------------------------------------------------------------
 # 4. MODEL LAYER
 # -----------------------------------------------------------------------------
 models:
   stage1:                              # detection: normal vs suspect
     zscore_baseline:  {enabled: true}
-    isolation_forest: {enabled: true, n_estimators: 200, max_samples: 512}
-    one_class_svm:    {enabled: true, nu: 0.02, gamma: scale, max_train_samples: 8000}
-    autoencoder:      {enabled: true, hidden: [32, 8], epochs: 30, batch_size: 512, lr: 0.001,
-                       patience: 4, max_train_samples: 300000}
+    # unsupervised settings tuned on the validation period (Dec 2026, see the project log)
+    isolation_forest: {enabled: true, n_estimators: 300, max_samples: 4096, max_features: 1.0}
+    one_class_svm:    {enabled: true, nu: 0.05, gamma: 0.02, max_train_samples: 8000}
+    autoencoder:      {enabled: true, hidden: [32, 16, 4], epochs: 40, batch_size: 512, lr: 0.001,
+                       patience: 6, score_agg: mean, max_train_samples: 300000}
     lstm_autoencoder: {enabled: false, window: 24, hidden: 32, epochs: 10, batch_size: 256, lr: 0.001,
                        max_train_samples: 40000}    # optional (slower): set enabled: true
     random_forest:    {enabled: true, n_estimators: 200, min_samples_leaf: 2, max_samples: 0.3,
@@ -126,6 +141,10 @@ models:
   threshold:
     strategy: f1                       # f1 = maximise F1 on validation ; fpr = reach target_fpr on validation
     target_fpr: 0.01
+
+  # Score smoothing: candidate numbers of past readings to average the score over; the best on
+  # validation is kept per model. Tested with [1, 3, 6, 12]: no gain, so it is off ([1]).
+  score_smoothing: [1]
 
 # -----------------------------------------------------------------------------
 # 5. EVALUATION LAYER

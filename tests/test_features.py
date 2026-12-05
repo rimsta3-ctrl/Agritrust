@@ -36,3 +36,24 @@ def test_stuck_sensor_raises_flat_feature(cfg, grid):
     F = fb.transform(g, keep_missing=True)
     assert F.loc[rows[-1], "temperature_flat"] > np.log1p(30)
     assert F.loc[rows[-1], "temperature_std_s"] < 1e-4
+
+
+def test_dew_point_matches_reference_values():
+    import pandas as pd
+    from agri_anomaly.features import dew_point
+    # 20 degC at 50 % RH -> about 9.3 degC; saturated air -> dew point = temperature
+    assert abs(float(dew_point(pd.Series([20.0]), pd.Series([50.0])).iloc[0]) - 9.3) < 0.1
+    assert abs(float(dew_point(pd.Series([25.0]), pd.Series([100.0])).iloc[0]) - 25.0) < 0.01
+
+
+def test_virtual_sensor_flags_a_small_offset(cfg, grid):
+    """A +2 degC shift on one sensor is invisible in its own history but obvious against its virtual twin."""
+    fb = FeatureBuilder.from_config(cfg, "5min").fit(grid)
+    assert fb.nb_ and "dewpoint_nres" in fb.transform(grid).columns
+    g = grid.copy()
+    rows = g.index[g["sensor_id"] == "AF19"][700:760]
+    g.loc[rows, "temperature"] += 2.0
+    F = fb.transform(g, keep_missing=True)
+    inside = F.loc[rows, ["temperature_nres", "dewpoint_nres"]].abs().median()
+    outside = F.loc[g.index[g["sensor_id"] == "AF19"][:600], ["temperature_nres", "dewpoint_nres"]].abs().median()
+    assert (inside > 3 * outside).all()

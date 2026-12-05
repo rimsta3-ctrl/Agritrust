@@ -8,7 +8,6 @@ sensors **and to say what kind of anomaly each one is**: outlier, sensor fault o
   columns `Date | Time | Onboard Temperature | Onboard Humidity | RSSI | SNR`, 668,368 messages.
   Study window: **17 April 2020 06:38 to 3 July 2020 06:00**, the period when all 27 sensors were in the
   greenhouse (see `reports/data_audit.md`).
-* Full design: **[ARCHITECTURE.md](ARCHITECTURE.md)**. Read it first; you can reuse it in the report.
 
 ```
 raw data → 1 DATA → 2 SIMULATION → 3 FEATURES → 4 MODELS (stage 1 detect, stage 2 qualify) → 5 EVALUATION → 6 DASHBOARD
@@ -44,6 +43,7 @@ You can also run the stages one by one, which is useful when you change only one
 | `scripts/03_build_features.py`  | features | `data/features/*.parquet`, `models/feature_builder.joblib`       |
 | `scripts/04_train_models.py`    | training | `models/stage1/*.joblib`, `models/stage2/*.joblib`, `reports/training_summary.csv` |
 | `scripts/05_evaluate.py`        | evaluation | `reports/results_summary.md`, `reports/results_*.csv`, `reports/figures/*.png` |
+| `scripts/06_compare_versions.py`| v1 vs v2 | `reports/ablation_validation.csv`, `reports/robustness_seeds.csv` (about 6 min) |
 
 `reports/results_summary.md` holds the tables ready to paste into the report.
 
@@ -69,7 +69,6 @@ or write the exact names.
 
 ```
 agri-iot-anomaly/
-├── ARCHITECTURE.md          full design (layers, scenarios, features, models, evaluation protocol)
 ├── config.yaml              every path and parameter (seed, scenarios, windows, models, threshold)
 ├── requirements.txt
 ├── src/agri_anomaly/
@@ -95,43 +94,40 @@ agri-iot-anomaly/
 
 ---
 
-## Results on the real data (reference run, seed 42, test split 17 June to 3 July 2020)
+## Results on the real data (v2, reference run, seed 42, test split 17 June to 3 July 2020)
 
-Full tables: `reports/results_summary.md`. Figures: `reports/figures/`.
+Full tables: `reports/results_summary.md`. Figures: `reports/figures/`. v1 = first report (Nov 2026);
+v2 = after the professors' feedback (Dec 2026): virtual sensor + dew point, compact feature set for the
+unsupervised models, settings tuned on validation (see "What changed in v2" below).
 
-| Stage-1 detector  | Type         | Precision | Recall | F1   | PR-AUC | False-positive rate |
-|-------------------|--------------|-----------|--------|------|--------|---------------------|
-| Random Forest     | supervised   | 0.84      | 0.77   | 0.81 | 0.85   | 0.9 %               |
-| XGBoost           | supervised   | 0.81      | 0.79   | 0.80 | 0.85   | 1.2 %               |
-| z-score baseline  | rule         | 0.66      | 0.52   | 0.58 | 0.62   | 1.7 %               |
-| Autoencoder       | unsupervised | 0.55      | 0.55   | 0.55 | 0.46   | 2.7 %               |
-| One-Class SVM     | unsupervised | 0.51      | 0.59   | 0.55 | 0.51   | 3.5 %               |
-| Isolation Forest  | unsupervised | 0.26      | 0.59   | 0.36 | 0.32   | 10.5 %              |
+| Stage-1 detector  | Type         | F1 v1 | F1 v2 | PR-AUC v2 | False alarms per day (27 sensors) v1 → v2 |
+|-------------------|--------------|-------|-------|-----------|-------------------------------------------|
+| XGBoost           | supervised   | 0.80  | **0.81** | 0.87   | 73 → 69     |
+| Random Forest     | supervised   | 0.81  | 0.79  | 0.86      | 56 → 88     |
+| Isolation Forest  | unsupervised | 0.36  | **0.70** | 0.74   | 662 → 138   |
+| One-Class SVM     | unsupervised | 0.55  | **0.63** | 0.67   | 224 → 224   |
+| z-score rule      | rule         | 0.58  | 0.58  | 0.62      | 104 → 104 (unchanged reference) |
+| Autoencoder       | unsupervised | 0.55  | 0.52  | 0.49      | 171 → 348   |
 
-* Almost every event is caught by at least one alert (event recall 0.83 to 1.0 for all ML models). The point-level
-  scores are lower, because the first and last steps of an event are hard to separate from normal data.
-* Stage 2 (type of anomaly) reaches about 81 % accuracy on the true anomalies (macro F1 0.81 to 0.83).
-* End to end, on 4 classes (normal / outlier / fault / falsification): macro F1 0.77 with XGBoost in stage 1, and
-  0.67 with the best unsupervised detector. Telling faults from falsifications is the hardest part.
-* Points to discuss in the report: the simple z-score rule is as good as the unsupervised ML models here, and
-  the scores move by about ±0.05 when the attacks are placed differently (`project.seed`). Report a mean over a
-  few seeds.
+* Over three different placements of the simulated attacks (`scripts/06_compare_versions.py`), the best
+  unsupervised detector goes from F1 0.57 to **0.72 ± 0.02** (Isolation Forest 0.37 → 0.72, One-Class SVM 0.55 → 0.64).
+  The gap with the supervised models shrinks from 0.25 to about 0.09.
+* Every unsupervised model now raises at least one alert on 92–100 % of the attacks of every scenario.
+* End to end on 4 classes with the best unsupervised detector in front: macro F1 0.67 → 0.72; falsification
+  F1 0.36 → 0.51.
+* The autoencoder did not benefit: it ranks attacks slightly better (PR-AUC up) but raises more false alarms.
 
-## Suggested next steps
+### What changed in v2
 
-1. Read `reports/data_audit.md` (study window, network outages, cleaning) and write the data chapter.
-2. Validate the scenario-to-category table (ARCHITECTURE.md §4.2) with your supervisor.
-3. Tune: feature windows, scenario intensities, model parameters, threshold strategy (`f1` or `fpr`).
-4. Turn on the LSTM autoencoder (`config.yaml > models > stage1 > lstm_autoencoder > enabled: true`).
-5. Extensions: weather context, a spoofing scenario using RSSI, an MQTT live stream (ARCHITECTURE.md §7).
+| Change | Why | Kept? |
+|---|---|---|
+| **Virtual sensor**: each sensor predicted from its 5 most similar sensors (median of their predictions), gap standardised per sensor and per 3-hour slot | Compares each sensor with its real "twins" instead of the median of all 27 | yes |
+| **Dew point** virtual sensor (from temperature + humidity) | Water vapour is nearly uniform in a mixed greenhouse, so an attack on either variable breaks it: single best clue (PR-AUC 0.80 on validation) | yes |
+| **Compact feature set** for unsupervised models (virtual-sensor gaps + own dynamics, 18 features) | Radio and time-of-day features carried no signal for the simulated attacks and only added noise | yes |
+| **Tuned settings** (Isolation Forest 4,096 samples per tree; One-Class SVM nu 0.05, gamma 0.02; autoencoder 32-16-4) | Chosen on validation only | yes |
+| Per-sensor scaling of the other features | Tested: lowered the autoencoder | no |
+| Score smoothing over past readings | Tested (1, 3, 6, 12 readings): no gain | no (option kept, off) |
+| Ensemble of the unsupervised models | Tested: no better than Isolation Forest alone | no |
 
-### Splitting the work between two people
-
-| Person A                                         | Person B                                        |
-|--------------------------------------------------|-------------------------------------------------|
-| literature review: IoT architecture and attacks  | literature review: anomaly-detection methods    |
-| data layer and audit, attack scenarios           | features, models, tuning                        |
-| dashboard                                        | evaluation and figures                          |
-| shared: report, presentation, demo               |                                                 |
-
-Work on separate Git branches. Both of you use the same `config.yaml`, so the results stay comparable.
+Every choice was made on the validation period; the test period was used once for the final numbers.
+`reports/ablation_validation.csv` shows the effect of each step.

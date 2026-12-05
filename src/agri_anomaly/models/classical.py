@@ -39,8 +39,10 @@ class IsolationForestDetector(BaseDetector):
     def fit(self, X, y=None, groups=None):
         Xn = self._check_columns(X)
         self.scaler = StandardScaler().fit(Xn)
+        ms = self.params.get("max_samples", 512)
         self.model = IsolationForest(n_estimators=self.params.get("n_estimators", 200),
-                                     max_samples=self.params.get("max_samples", 512),
+                                     max_samples=min(ms, len(Xn)) if isinstance(ms, int) else ms,
+                                     max_features=self.params.get("max_features", 1.0),
                                      random_state=self.seed, n_jobs=-1)
         self.model.fit(self.scaler.transform(Xn))
         return self

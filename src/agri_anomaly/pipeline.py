@@ -16,6 +16,7 @@ from .attacks import AttackSimulator
 from .config import ensure_dirs, resolve_path
 from .features import FeatureBuilder
 from .models import BaseDetector, build_stage1, build_stage2
+from .models.base import smooth_scores
 from .synthetic import generate
 from .utils import set_seed, timer
 
@@ -31,6 +32,14 @@ def _meta(cfg) -> dict:
 def _feature_names(cfg) -> list[str]:
     with open(resolve_path(cfg, "features") / "feature_names.json", encoding="utf-8") as f:
         return json.load(f)
+
+
+def model_columns(cfg: dict, names: list[str], kind: str) -> list[str]:
+    """Supervised models and the rule see every feature; unsupervised ones the compact set."""
+    patterns = cfg["features"].get("unsupervised_features")
+    if kind != "unsupervised" or not patterns:
+        return names
+    return [c for c in names if any(p in c for p in patterns)]
 
 
 # ============================================================================ 1. data
@@ -135,19 +144,29 @@ def train_models(cfg: dict) -> pd.DataFrame:
     thr_cfg = cfg["models"]["threshold"]
     rows = []
 
+    y_va, g_va = va["label"].to_numpy(), va["sensor_id"].to_numpy()
+    windows = cfg["models"].get("score_smoothing", [1]) or [1]
     for name, model in build_stage1(cfg).items():
         src = ta if model.kind == "supervised" else tc
-        with timer(f"train {name}", log):
+        cols = model_columns(cfg, names, model.kind)
+        with timer(f"train {name} ({len(cols)} features)", log):
             t0 = time.perf_counter()
-            model.fit(src[names], src["label"].to_numpy(), src["sensor_id"].to_numpy())
+            model.fit(src[cols], src["label"].to_numpy(), src["sensor_id"].to_numpy())
             train_s = time.perf_counter() - t0
-        s_val = model.score(va[names], va["sensor_id"].to_numpy())
-        model.threshold = E.choose_threshold(s_val, va["label"].to_numpy(), thr_cfg["strategy"], thr_cfg["target_fpr"])
-        m = E.binary_metrics(va["label"].to_numpy(), s_val, (s_val >= model.threshold).astype(int))
+        raw_val = model.score(va[cols], g_va)
+        best = None
+        for w in windows:                      # smoothing window and threshold chosen on validation
+            s_val = smooth_scores(raw_val, g_va, w)
+            thr = E.choose_threshold(s_val, y_va, thr_cfg["strategy"], thr_cfg["target_fpr"])
+            m = E.binary_metrics(y_va, s_val, (s_val >= thr).astype(int))
+            if best is None or m["f1"] > best[2]["f1"]:
+                best = (w, thr, m)
+        model.smooth_window, model.threshold, m = best
         model.val_f1 = m["f1"]
         model.save(mdir / "stage1" / f"{name}.joblib")
         rows.append({"stage": 1, "model": name, "kind": model.kind, "trained_on": model.trained_on,
-                     "train_rows": len(src), "train_time_s": round(train_s, 2), "threshold": model.threshold,
+                     "features": len(cols), "train_rows": len(src), "train_time_s": round(train_s, 2),
+                     "smooth_window": model.smooth_window, "threshold": model.threshold,
                      "val_f1": round(m["f1"], 4), "val_pr_auc": round(m["pr_auc"], 4)})
 
     anom_tr, anom_va = ta[ta["label"] == 1], va[va["label"] == 1]

@@ -40,7 +40,7 @@ def binary_metrics(y: np.ndarray, scores: np.ndarray, pred: np.ndarray) -> dict:
 def timed_scores(model, X, groups=None) -> tuple[np.ndarray, float]:
     """Scores and inference time in microseconds per sample."""
     t0 = time.perf_counter()
-    s = model.score(X, groups)
+    s = model.anomaly_score(X, groups) if hasattr(model, "anomaly_score") else model.score(X, groups)
     dt = time.perf_counter() - t0
     return s, 1e6 * dt / max(1, len(X))
 

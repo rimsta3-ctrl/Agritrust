@@ -22,8 +22,28 @@ Features, for each measured variable v (temperature, humidity):
     v_flat        log(1 + number of identical consecutive values)   -> stuck
 Network context (if present): rssi_dev, snr_dev (deviation from rolling median)
 Time context: hour_sin, hour_cos, gap (log of steps since the last received message)
+
+Virtual sensor (v2, `features.neighbours`), for each variable v:
+    For every sensor, its k most similar sensors are found on the clean training data (pairwise linear
+    fit v_i = a + b * v_j, ranked by residual spread). At each time step every neighbour gives a
+    prediction a + b * v_j; the MEDIAN of these k predictions is the "virtual sensor" (robust: one
+    faulty or attacked neighbour cannot move it). The gap between the sensor and its virtual twin is
+    standardised by what is usual for that sensor at that time of day (3-hour buckets, fitted on train).
+    v_nres        standardised gap with the virtual sensor               -> offset, injection, replay, stuck
+    v_nres_s      its mean over the short window                         -> sustained small gaps
+    v_nres_l      its mean over the long window                          -> drift, long offsets
+    v_ndiff       standardised gap between own change and the neighbours' -> moves "alone"
+Dew point (v2, `features.dewpoint`): relative humidity depends on the LOCAL temperature, but the
+amount of water vapour in the air (dew point, from temperature and humidity with the Magnus formula) is
+almost the same everywhere in a well-mixed greenhouse. Its virtual-sensor features (dewpoint_nres, ...)
+are the sharpest clue: an attack on either temperature or humidity alone breaks it.
+Per-sensor scaling (v2, `features.per_sensor_scaling`): level-dependent features are divided by
+their usual spread for that sensor (median and MAD on train), so a naturally noisy sensor is not
+mistaken for an anomalous one.
 """
 from __future__ import annotations
+
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -34,6 +54,16 @@ from .utils import to_steps
 EPS = 1e-6
 
 
+def dew_point(temperature: pd.Series, humidity: pd.Series) -> pd.Series:
+    """Dew point in degC from air temperature (degC) and relative humidity (%), Magnus formula."""
+    rh = humidity.clip(lower=1.0, upper=100.0)
+    g = np.log(rh / 100.0) + 17.62 * temperature / (243.12 + temperature)
+    return 243.12 * g / (17.62 - g)
+
+# features divided by their usual per-sensor spread when per_sensor_scaling is on
+SCALED_SUFFIXES = ("_diff", "_std_s", "_std_l", "_dev_med", "_xdev", "_xdev_mean", "_xdiff", "rssi_dev", "snr_dev")
+
+
 def _groll(s: pd.Series, groups: pd.Series, window: int, how: str, min_periods: int | None = None) -> pd.Series:
     mp = min_periods or max(2, window // 3)
     return s.groupby(groups, sort=False).transform(lambda x: getattr(x.rolling(window, min_periods=mp), how)())
@@ -41,7 +71,14 @@ def _groll(s: pd.Series, groups: pd.Series, window: int, how: str, min_periods: 
 
 class FeatureBuilder:
     def __init__(self, variables: list[str], network_variables: list[str], freq: str,
-                 short_window: str = "30min", long_window: str = "3h", corr_window: str = "2h"):
+                 short_window: str = "30min", long_window: str = "3h", corr_window: str = "2h",
+                 neighbours: dict | None = None, per_sensor_scaling: bool = False, dewpoint: bool = False):
+        self.nb_cfg = dict(neighbours or {"enabled": False})
+        self.dewpoint = bool(dewpoint) and {"temperature", "humidity"} <= set(variables)
+        self.per_sensor_scaling = bool(per_sensor_scaling)
+        self.nb_: dict = {}
+        self.nb_stats_: dict = {}
+        self.scale_: dict = {}
         self.variables = list(variables)
         self.network_variables = list(network_variables)
         self.freq = freq
@@ -57,7 +94,19 @@ class FeatureBuilder:
     def from_config(cls, cfg: dict, freq: str) -> "FeatureBuilder":
         f = cfg["features"]
         return cls(cfg["data"]["variables"], cfg["data"].get("network_variables", []), freq,
-                   f["short_window"], f["long_window"], f["corr_window"])
+                   f["short_window"], f["long_window"], f["corr_window"],
+                   neighbours=f.get("neighbours"), per_sensor_scaling=f.get("per_sensor_scaling", False),
+                   dewpoint=f.get("dewpoint", False))
+
+    @property
+    def nb_variables(self) -> list[str]:
+        """Variables that get a virtual sensor (the measured ones, plus dew point when enabled)."""
+        return self.variables + (["dewpoint"] if self.dewpoint else [])
+
+    def _with_derived(self, df: pd.DataFrame) -> pd.DataFrame:
+        if self.dewpoint and "dewpoint" not in df.columns:
+            df = df.assign(dewpoint=dew_point(df["temperature"], df["humidity"]))
+        return df
 
     # ------------------------------------------------------------------ fit
     def fit(self, df_train_clean: pd.DataFrame) -> "FeatureBuilder":
@@ -68,7 +117,109 @@ class FeatureBuilder:
             self.offsets_[v] = xdev.groupby([df["sensor_id"], hour]).median()
             self.global_offset_[v] = float(xdev.median())
         self.net_used_ = [c for c in self.network_variables if c in df.columns and df[c].notna().mean() > 0.5]
+        if self.nb_cfg.get("enabled"):
+            self._fit_neighbours(self._with_derived(df))
+        self.scale_ = {}
+        if self.per_sensor_scaling:
+            F = self.transform(df_train_clean)
+            g = F["sensor_id"]
+            for c in [c for c in self.feature_names_ if c.endswith(SCALED_SUFFIXES)]:
+                med = F[c].groupby(g).median()
+                mad = (F[c] - g.map(med)).abs().groupby(g).median() * 1.4826
+                self.scale_[c] = (med, mad.clip(lower=max(1e-3, float(mad.median()) * 0.1)))
         return self
+
+    # ------------------------------------------------------------------ virtual sensors
+    def _fit_neighbours(self, df: pd.DataFrame) -> None:
+        k = int(self.nb_cfg.get("k", 5))
+        self.hour_bucket = int(self.nb_cfg.get("hour_bucket", 3))
+        for v in self.nb_variables:
+            W = df.pivot(index="timestamp", columns="sensor_id", values=v)
+            X, cols = W.to_numpy(float), list(W.columns)
+            nb = {}
+            for i, s in enumerate(cols):
+                cand = []
+                for j, t in enumerate(cols):
+                    m = ~np.isnan(X[:, i]) & ~np.isnan(X[:, j])
+                    if i == j or m.sum() < 288:
+                        continue
+                    b, a = np.polyfit(X[m, j], X[m, i], 1)
+                    r = X[m, i] - (a + b * X[m, j])
+                    cand.append((float(1.4826 * np.median(np.abs(r - np.median(r)))), t, float(a), float(b)))
+                cand.sort(key=lambda c: c[0])
+                nb[s] = [(t, a, b) for _, t, a, b in cand[:k]]
+            self.nb_[v] = nb
+            R, dR = self._nb_residuals(W, v)
+            bucket = (W.index.hour // self.hour_bucket).to_numpy()
+            nb_b = 24 // self.hour_bucket
+            stats = {}
+            for name, M in (("r", R), ("d", dR)):
+                med, mad = np.full((len(cols), nb_b), np.nan), np.full((len(cols), nb_b), np.nan)
+                for i in range(len(cols)):
+                    for bk in range(nb_b):
+                        x = M[(bucket == bk), i]
+                        x = x[~np.isnan(x)]
+                        if len(x) >= 30:
+                            med[i, bk] = np.median(x)
+                            mad[i, bk] = 1.4826 * np.median(np.abs(x - med[i, bk]))
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)
+                    med = np.where(np.isnan(med), np.nanmedian(med, axis=1, keepdims=True), med)
+                    mad = np.where(np.isnan(mad), np.nanmedian(mad, axis=1, keepdims=True), mad)
+                mad = np.maximum(np.nan_to_num(mad, nan=1.0), max(1e-3, float(np.nanmedian(mad)) * 0.1))
+                stats[name] = (dict(zip(cols, np.nan_to_num(med))), dict(zip(cols, mad)))
+            self.nb_stats_[v] = stats
+
+    def _nb_residuals(self, W: pd.DataFrame, v: str) -> tuple[np.ndarray, np.ndarray]:
+        """Gap with the virtual sensor (level) and with its change, as T x S arrays (NaN if unknown)."""
+        cols = list(W.columns)
+        X = W.to_numpy(float)
+        dX = np.vstack([np.full((1, X.shape[1]), np.nan), np.diff(X, axis=0)])
+        pos = {s: i for i, s in enumerate(cols)}
+        R, dR = np.full_like(X, np.nan), np.full_like(X, np.nan)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for s, nbs in self.nb_[v].items():
+                if s not in pos:
+                    continue
+                use = [(pos[t], a, b) for t, a, b in nbs if t in pos]
+                if not use:
+                    continue
+                P = np.column_stack([a + b * X[:, j] for j, a, b in use])
+                dP = np.column_stack([b * dX[:, j] for j, a, b in use])
+                R[:, pos[s]] = X[:, pos[s]] - np.nanmedian(P, axis=1)
+                dR[:, pos[s]] = dX[:, pos[s]] - np.nanmedian(dP, axis=1)
+        return R, dR
+
+    def _nb_features(self, df: pd.DataFrame) -> dict:
+        out = {}
+        df = self._with_derived(df)
+        for v in self.nb_variables:
+            W = df.pivot(index="timestamp", columns="sensor_id", values=v)
+            cols = list(W.columns)
+            R, dR = self._nb_residuals(W, v)
+            bucket = (W.index.hour // self.hour_bucket).to_numpy()
+            Z = {}
+            for name, M in (("r", R), ("d", dR)):
+                med_t, mad_t = self.nb_stats_[v][name]
+                Zm = np.full_like(M, np.nan)
+                for i, s in enumerate(cols):
+                    if s in med_t:
+                        Zm[:, i] = (M[:, i] - med_t[s][bucket]) / mad_t[s][bucket]
+                Z[name] = Zm
+            rz = pd.DataFrame(Z["r"], index=W.index, columns=cols)
+            arrays = {f"{v}_nres": rz.to_numpy(),
+                      f"{v}_nres_s": rz.rolling(self.ws, min_periods=1).mean().to_numpy(),
+                      f"{v}_nres_l": rz.rolling(self.wl, min_periods=1).mean().to_numpy(),
+                      f"{v}_ndiff": Z["d"]}
+            ri = W.index.get_indexer(df["timestamp"])
+            ci = pd.Index(cols).get_indexer(df["sensor_id"])
+            ok = (ri >= 0) & (ci >= 0)
+            for name, A in arrays.items():
+                col = np.full(len(df), np.nan)
+                col[ok] = A[ri[ok], ci[ok]]
+                out[name] = col
+        return out
 
     # ------------------------------------------------------------------ transform
     def transform(self, df: pd.DataFrame, keep_missing: bool = False) -> pd.DataFrame:
@@ -108,6 +259,9 @@ class FeatureBuilder:
             run = same.astype(int).groupby([g, block], sort=False).cumsum()
             feats[f"{v}_flat"] = np.log1p(run)
 
+        if self.nb_:
+            feats.update(self._nb_features(df))
+
         for c in self.net_used_:
             feats[f"{c}_dev"] = df[c] - _groll(df[c], g, self.wl, "median")
 
@@ -121,7 +275,11 @@ class FeatureBuilder:
         else:
             feats["gap"] = 0.0
 
-        F = pd.DataFrame(feats).replace([np.inf, -np.inf], np.nan).fillna(0.0).astype("float32")
+        F = pd.DataFrame(feats, index=df.index).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        for c, (med, mad) in self.scale_.items():
+            if c in F:
+                F[c] = (F[c] - g.map(med).fillna(0.0)) / g.map(mad).fillna(1.0)
+        F = F.astype("float32")
         self.feature_names_ = list(F.columns)
         meta_cols = ["timestamp", "sensor_id", *self.variables,
                      *[c for c in df.columns if c.endswith("_clean")],

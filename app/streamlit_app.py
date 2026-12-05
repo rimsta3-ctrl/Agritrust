@@ -73,7 +73,7 @@ def score_sensor(F: pd.DataFrame, sensor: str, model_name: str):
     _, _, _, s1, s2, names = load_everything()
     sub = F[F["sensor_id"] == sensor].reset_index(drop=True)
     model = s1[model_name]
-    scores = model.score(sub[names], sub["sensor_id"].to_numpy())
+    scores = model.anomaly_score(sub[names], sub["sensor_id"].to_numpy())
     best2 = max(s2, key=lambda k: getattr(s2[k], "val_macro_f1", 0)) if s2 else None
     types = s2[best2].predict(sub[names]) if best2 else np.full(len(sub), "anomaly", dtype=object)
     return sub, scores, types

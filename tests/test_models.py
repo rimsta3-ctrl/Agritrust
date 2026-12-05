@@ -40,8 +40,11 @@ def test_detector_interface(name, tables, tmp_path):
     model.threshold = choose_threshold(s, y)
     model.save(tmp_path / f"{name}.joblib")
     again = BaseDetector.load(tmp_path / f"{name}.joblib")
-    assert np.array_equal(again.predict(att[names], att["sensor_id"].to_numpy()),
-                          model.predict(att[names], att["sensor_id"].to_numpy()))
+    assert again.threshold == model.threshold
+    # scores, not exact 0/1 predictions: random_forest sums its trees in parallel (n_jobs=-1), so scores
+    # can differ by ~1e-16 between calls and a row lying exactly on the threshold may flip side
+    assert np.allclose(again.score(att[names], att["sensor_id"].to_numpy()),
+                       model.score(att[names], att["sensor_id"].to_numpy()))
 
 
 def test_threshold_strategies():

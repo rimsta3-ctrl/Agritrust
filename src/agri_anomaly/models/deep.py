@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 
 import numpy as np
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import QuantileTransformer, StandardScaler
 
 from .base import BaseDetector, subsample
 
@@ -62,6 +62,8 @@ def _train_loop(model, X_tr, X_va, epochs, batch_size, lr, patience, seed, label
 
 
 class AutoencoderDetector(BaseDetector):
+    """Dense autoencoder. score_agg: how the per-feature reconstruction errors become one score:
+    'mean' (all features), 'max' or 'top3' (an attack that shows in 1-3 features is not diluted)."""
     name, kind = "autoencoder", "unsupervised"
 
     def _build(self, d):
@@ -79,7 +81,11 @@ class AutoencoderDetector(BaseDetector):
         _require_torch()
         Xn = self._check_columns(X)
         Xs, _ = subsample(Xn, None, self.params.get("max_train_samples", 300000), self.seed)
-        self.scaler = StandardScaler().fit(Xs)
+        if self.params.get("scaler", "standard") == "quantile":   # maps each feature to a normal shape
+            self.scaler = QuantileTransformer(output_distribution="normal", n_quantiles=1000,
+                                              subsample=200000, random_state=self.seed).fit(Xs)
+        else:
+            self.scaler = StandardScaler().fit(Xs)
         Z = np.clip(self.scaler.transform(Xs), -10, 10).astype(np.float32)
         rng = np.random.default_rng(self.seed)
         idx = rng.permutation(len(Z))
@@ -94,10 +100,17 @@ class AutoencoderDetector(BaseDetector):
         Z = np.clip(self.scaler.transform(self._check_columns(X)), -10, 10).astype(np.float32)
         self.net.eval()
         out = np.empty(len(Z))
+        agg = self.params.get("score_agg", "mean")      # mean | max | top3 of the per-feature errors
         with torch.no_grad():
             for i in range(0, len(Z), 65536):
                 zb = torch.from_numpy(Z[i:i + 65536])
-                out[i:i + 65536] = ((self.net(zb) - zb) ** 2).mean(dim=1).numpy()
+                err = (self.net(zb) - zb) ** 2
+                if agg == "max":
+                    out[i:i + 65536] = err.max(dim=1).values.numpy()
+                elif agg == "top3":
+                    out[i:i + 65536] = err.topk(min(3, err.shape[1]), dim=1).values.mean(dim=1).numpy()
+                else:
+                    out[i:i + 65536] = err.mean(dim=1).numpy()
         return out
 
 
