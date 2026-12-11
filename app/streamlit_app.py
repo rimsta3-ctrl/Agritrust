@@ -21,6 +21,7 @@ import plotly.graph_objects as go  # noqa: E402
 import streamlit as st  # noqa: E402
 from plotly.subplots import make_subplots  # noqa: E402
 
+from agri_anomaly.alerts import ClueExplainer, budget_threshold, incidents, with_second_line  # noqa: E402
 from agri_anomaly.attacks import AttackSimulator  # noqa: E402
 from agri_anomaly.config import load_config, resolve_path  # noqa: E402
 from agri_anomaly.pipeline import _feature_names, _meta, load_models, pick_stage1  # noqa: E402
@@ -69,6 +70,20 @@ def features_for(mode: str, sensor: str, scenario: str, start: str, steps: int, 
     return fb.transform(frame), events
 
 
+@st.cache_resource(show_spinner="Preparing the clue explainer...")
+def load_explainer() -> ClueExplainer:
+    cfg, meta, _, _, _, names = load_everything()
+    tc = pd.read_parquet(resolve_path(cfg, "features") / "train_clean.parquet", columns=names)
+    return ClueExplainer(meta["freq"]).fit(tc, names)
+
+
+@st.cache_data(show_spinner="Scoring the validation period...")
+def validation_scores(model_name: str) -> tuple[np.ndarray, np.ndarray]:
+    cfg, _, _, s1, _, names = load_everything()
+    va = pd.read_parquet(resolve_path(cfg, "features") / "val_attacked.parquet")
+    return s1[model_name].anomaly_score(va[names], va["sensor_id"].to_numpy()), va["label"].to_numpy()
+
+
 def score_sensor(F: pd.DataFrame, sensor: str, model_name: str):
     _, _, _, s1, s2, names = load_everything()
     sub = F[F["sensor_id"] == sensor].reset_index(drop=True)
@@ -80,11 +95,11 @@ def score_sensor(F: pd.DataFrame, sensor: str, model_name: str):
 
 
 # ----------------------------------------------------------------------------- figure
-def make_figure(sub, variable, scores, thr, types, upto=None):
+def make_figure(sub, variable, scores, thr, types, upto=None, flagged=None):
+    flagged = scores >= thr if flagged is None else np.asarray(flagged, dtype=bool)
     if upto is not None:
         keep = np.arange(len(sub)) <= upto
-        sub, scores, types = sub[keep], scores[keep], types[keep]
-    flagged = scores >= thr
+        sub, scores, types, flagged = sub[keep], scores[keep], types[keep], flagged[keep]
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.68, 0.32], vertical_spacing=0.05)
     if f"{variable}_clean" in sub:
         fig.add_trace(go.Scattergl(x=sub["timestamp"], y=sub[f"{variable}_clean"], name="original value",
@@ -152,6 +167,19 @@ with st.sidebar:
     default = pick_stage1(s1, "best_unsupervised")
     model_name = st.selectbox("Stage-1 model", list(s1), index=list(s1).index(default),
                               format_func=lambda k: f"{k} ({s1[k].kind})")
+    thr_mode = st.radio("Alert threshold", ["Best F1 on validation", "Alarm budget"],
+                        help="Alarm budget: the threshold that gives at most N false alarms per sensor and per "
+                             "day on the validation period.")
+    budget = None
+    if thr_mode == "Alarm budget":
+        budget = st.number_input("False alarms per sensor per day", 0.1, 20.0, 1.0, 0.5)
+    acfg = cfg.get("alerts", {})
+    z_thr = acfg.get("second_line_zscore")
+    second = st.checkbox("Second line: greenhouse-wide check", value=False, disabled=z_thr is None or
+                         "zscore_baseline" not in s1,
+                         help="Also alert when the z-score rule, which compares the sensor with the median of ALL "
+                              "sensors, passes a strict threshold. Helps when several neighbours are attacked "
+                              "together (stress tests), at the cost of a few more false alarms.")
 
 try:
     F, events = features_for(mode, sensor, scenario, start, steps, intensity, attack_var)
@@ -159,43 +187,65 @@ except ValueError as e:
     st.warning(str(e))
     st.stop()
 sub, scores, types = score_sensor(F, sensor, model_name)
-
 with st.sidebar:
     calib = float(s1[model_name].threshold)
+    if budget is not None:
+        s_va, y_va = validation_scores(model_name)
+        calib = float(budget_threshold(s_va, y_va, budget, meta["freq"]))
     lo, hi = float(np.quantile(scores, 0.01)), float(np.quantile(scores, 0.999))
     lo, hi = min(lo, calib), max(hi, calib * 1.5 if calib > 0 else hi)
-    thr = st.slider("Alert threshold", lo, hi, calib, (hi - lo) / 200 or 0.01,
-                    help="Default = threshold calibrated on the validation split")
+    thr = st.slider("Fine-tune the threshold", lo, hi, calib, (hi - lo) / 200 or 0.01,
+                    help="Starts at the threshold chosen above; move it to see the trade-off.")
     st.header("Live replay")
     speed = st.slider("Steps per frame", 6, 288, 48)
     play = st.button("Play the test period as a live stream")
 
-flagged = scores >= thr
+zs = s1["zscore_baseline"].anomaly_score(sub[names], sub["sensor_id"].to_numpy()) if second else None
+flagged = with_second_line(scores >= thr, zs, z_thr if second else None)
 truth = sub["label"].to_numpy() == 1
 tp = int((flagged & truth).sum())
-c = st.columns(5)
+inc, inc_ids = incidents(sub, flagged, scores, types, acfg.get("merge_gap", "30min"), int(acfg.get("min_alerts", 1)))
+c = st.columns(6)
 c[0].metric("Time steps", f"{len(sub):,}")
 c[1].metric("Alerts", f"{int(flagged.sum()):,}")
-c[2].metric("True anomalous steps", f"{int(truth.sum()):,}")
-c[3].metric("Precision", f"{tp / max(1, flagged.sum()):.0%}")
-c[4].metric("Recall", f"{tp / max(1, truth.sum()):.0%}")
+c[2].metric("Incidents", f"{len(inc):,}", help="Alerts less than 30 min apart on this sensor form one incident")
+c[3].metric("True anomalous steps", f"{int(truth.sum()):,}")
+c[4].metric("Precision", f"{tp / max(1, flagged.sum()):.0%}")
+c[5].metric("Recall", f"{tp / max(1, truth.sum()):.0%}")
 
 chart = st.empty()
 if play:
     for upto in range(0, len(sub), speed):
-        chart.plotly_chart(make_figure(sub, variable, scores, thr, types, upto), width="stretch",
+        chart.plotly_chart(make_figure(sub, variable, scores, thr, types, upto, flagged), width="stretch",
                            key=f"live_{upto}")
         time.sleep(0.05)
 else:
-    chart.plotly_chart(make_figure(sub, variable, scores, thr, types), width="stretch")
+    chart.plotly_chart(make_figure(sub, variable, scores, thr, types, flagged=flagged), width="stretch")
 
-st.subheader("Alerts")
-alerts = sub.loc[flagged, ["timestamp", variable]].copy()
-alerts["score"] = scores[flagged].round(3)
-alerts["predicted type"] = types[flagged]
-alerts["true category"] = sub.loc[flagged, "category"].to_numpy()
-alerts["true scenario"] = sub.loc[flagged, "scenario"].to_numpy()
-st.dataframe(alerts, width="stretch", height=260, hide_index=True)
+st.subheader("Incidents")
+if len(inc):
+    explainer = load_explainer()
+    n_clues = int(acfg.get("clues", 3))
+    ev_ids, scen = sub["event_id"].to_numpy(), sub["scenario"].to_numpy()
+    rows = []
+    for _, r in inc.iterrows():
+        mask = inc_ids == r["incident"]
+        truth_scen = pd.Series(scen[mask & (ev_ids >= 0)]).value_counts()
+        rows.append({"start": r["start"], "end": r["end"], "alerts": int(r["alerts"]),
+                     "duration (min)": int(r["duration_min"]), "predicted type": r["type"],
+                     "clues": " | ".join(explainer.explain(sub.iloc[int(r["peak_row"])], s1[model_name], n_clues)),
+                     "true scenario": truth_scen.index[0] if len(truth_scen) else "none (false alarm)"})
+    st.dataframe(pd.DataFrame(rows), width="stretch", height=280, hide_index=True,
+                 column_config={"clues": st.column_config.TextColumn(width="large")})
+else:
+    st.info("No incident for this sensor with these settings.")
 
+with st.expander("All flagged readings"):
+    alerts = sub.loc[flagged, ["timestamp", variable]].copy()
+    alerts["score"] = scores[flagged].round(3)
+    alerts["predicted type"] = types[flagged]
+    alerts["true category"] = sub.loc[flagged, "category"].to_numpy()
+    alerts["true scenario"] = sub.loc[flagged, "scenario"].to_numpy()
+    st.dataframe(alerts, width="stretch", height=260, hide_index=True)
 with st.expander("Ground-truth event log for this sensor"):
     st.dataframe(events[events["sensor_id"] == sensor], width="stretch", hide_index=True)

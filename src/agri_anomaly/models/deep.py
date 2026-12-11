@@ -129,7 +129,12 @@ class _LSTMAE(nn.Module if nn else object):
 
 
 class LSTMAutoencoderDetector(BaseDetector):
-    """Sequence autoencoder on the last `window` steps of each sensor (optional, slower)."""
+    """Sequence autoencoder on the last `window` steps of each sensor (optional, slower).
+
+    score_on: 'window' = reconstruction error averaged over the whole window (the original setting);
+              'last'   = error on the current reading only (the last step of the window), so an attack is
+                         not averaged with the normal readings that precede it.
+    score_agg: how the per-feature errors become one score: 'mean' or 'max'."""
     name, kind = "lstm_autoencoder", "unsupervised"
 
     def _windows(self, Z, groups, rows):
@@ -176,5 +181,11 @@ class LSTMAutoencoderDetector(BaseDetector):
             for i in range(0, len(Z), 8192):
                 rows = np.arange(i, min(i + 8192, len(Z)))
                 wb = torch.from_numpy(self._windows(Z, groups, rows).astype(np.float32))
-                out[rows] = ((self.net(wb) - wb) ** 2).mean(dim=(1, 2)).numpy()
+                err = (self.net(wb) - wb) ** 2
+                if self.params.get("score_on", "window") == "last":
+                    err = err[:, -1, :]
+                    out[rows] = (err.max(dim=1).values if self.params.get("score_agg", "mean") == "max"
+                                 else err.mean(dim=1)).numpy()
+                else:
+                    out[rows] = err.mean(dim=(1, 2)).numpy()
         return out

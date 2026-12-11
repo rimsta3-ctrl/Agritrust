@@ -153,3 +153,36 @@ evaluation:
   # stage-1 detectors placed in front of stage 2 for the end-to-end (4-class) evaluation
   end_to_end_stage1: [best_unsupervised, best_overall]
   timeline_examples: 3                 # number of example plots (one per attacked sensor)
+
+# -----------------------------------------------------------------------------
+# 6. ALERTS (phase 3) - what the operator sees in the dashboard (src/agri_anomaly/alerts.py)
+# -----------------------------------------------------------------------------
+alerts:
+  merge_gap: 30min                     # alerts on the same sensor closer than this form one incident
+  min_alerts: 2                        # an incident is shown once it has this many alerts; chosen on validation
+                                       # by scripts/10_alerts.py (fewest false incidents, >= 95 % of attacks kept)
+  clues: 3                             # plain-word clues shown per incident
+  second_line_zscore: 9.128            # strict z-score threshold of the optional second line, chosen on
+                                       # validation by scripts/07_stress_tests.py (reports/stress/)
+
+# -----------------------------------------------------------------------------
+# 7. STRESS TESTS (phase 3) - harder attacks, used only by scripts/07_stress_tests.py.
+#    They never enter training: the frozen v2 models are scored on them, one scenario and one
+#    difficulty level at a time, on the clean validation and test periods.
+# -----------------------------------------------------------------------------
+stress:
+  events_per_level: 12
+  min_gap: 3h
+  splits: [val, test]
+  scenarios:
+    # target + k of its 5 virtual-sensor neighbours shifted together; levels = k; intensity in std units
+    coordinated_offset:  {category: falsification, duration: [1h, 6h], intensity: 1.0, levels: [0, 1, 2, 3, 4]}
+    # temperature shifted, humidity recomputed so the dew point does not move; levels in std units
+    dewpoint_preserving: {category: falsification, duration: [1h, 6h], levels: [0.5, 1.0, 2.0]}
+    # control for the previous one: same temperature shift, humidity untouched
+    temperature_offset:  {category: falsification, duration: [1h, 6h], levels: [0.5, 1.0, 2.0]}
+    # fake node (injected or replayed values) with a stronger signal; levels = RSSI jump in dB
+    radio_spoofing:      {category: falsification, duration: [3h, 12h], payload: [injection, replay],
+                          levels: [0, 10, 20, 40]}
+    # smaller and slower drift than v2 (v2: 0.5-2 std over 6-24 h); levels = final bias in std units
+    stealthy_drift:      {category: fault, duration: [12h, 48h], levels: [0.25, 0.5, 1.0]}
