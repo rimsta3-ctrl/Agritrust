@@ -1,0 +1,123 @@
+# =============================================================================
+#  AgriTrust - continuous integration with GitHub Actions
+#
+#  When:  every push and pull request on main, and by hand
+#         (GitHub > Actions > CI > Run workflow).
+#  What:  three jobs, each one starts only if the previous one passed:
+#    1. lint      ruff stops the run on syntax errors and undefined names
+#    2. tests     the pytest suite on several Python versions (Linux) and on Windows,
+#                 with a coverage report
+#    3. pipeline  the whole pipeline (data -> attacks -> features -> training ->
+#                 evaluation) on synthetic data, then a quality gate on the F1 scores
+#  The real dataset is not in the repository (data/ is git-ignored), so CI uses the
+#  synthetic generator (src/agri_anomaly/synthetic.py) and config_ci.yaml.
+# =============================================================================
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# The workflow only needs to read the code.
+permissions:
+  contents: read
+
+# A new push on the same branch cancels the run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Same shell everywhere (Git Bash on Windows): a failing command stops the step.
+defaults:
+  run:
+    shell: bash
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
+  # CPU-only PyTorch: much smaller download than the default build with CUDA
+  TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: pip install ruff
+      - name: Check for syntax errors and undefined names
+        run: ruff check . --select E9,F63,F7,F82 --output-format=github
+
+  tests:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false          # let every combination finish, to see all failures at once
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.12", "3.13"]   # oldest supported, the one we develop on, newest
+        include:
+          - os: windows-latest   # the project is developed on Windows
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url ${{ env.TORCH_INDEX_URL }}
+          pip install -r requirements.txt pytest-cov
+      - name: Run the test suite
+        run: pytest -q --cov=agri_anomaly --cov-report=term --cov-report=xml --junitxml=test-results.xml
+      - name: Keep the test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: |
+            test-results.xml
+            coverage.xml
+          retention-days: 14
+
+  pipeline:
+    name: End-to-end pipeline (synthetic data)
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url ${{ env.TORCH_INDEX_URL }}
+          pip install -r requirements.txt
+      - name: Run the whole pipeline
+        run: python scripts/run_all.py --synthetic --config config_ci.yaml
+      - name: Quality gate on the F1 scores
+        run: python scripts/ci_quality_gate.py --config config_ci.yaml
+      - name: Keep the reports and figures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pipeline-reports
+          path: reports/ci/
+          retention-days: 14

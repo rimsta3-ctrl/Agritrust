@@ -1,5 +1,7 @@
 # AI-based detection of anomalous and falsified IoT sensor data for smart agriculture
 
+[![CI](https://github.com/rimsta3-ctrl/Agritrust/actions/workflows/ci.yml/badge.svg)](https://github.com/rimsta3-ctrl/Agritrust/actions/workflows/ci.yml)
+
 Tutored project (projet tutoré). The aim is to detect anomalous or falsified measurements from greenhouse LoRaWAN
 sensors **and to say what kind of anomaly each one is**: outlier, sensor fault or falsification.
 
@@ -34,6 +36,24 @@ streamlit run app/streamlit_app.py
 pytest -q
 ```
 
+### Continuous integration (GitHub Actions)
+
+Every push and pull request on `main` runs `.github/workflows/ci.yml` (results in the **Actions** tab):
+
+1. **Lint**: `ruff` stops the run on syntax errors and undefined names.
+2. **Tests**: `pytest` with a coverage report, on Python 3.10, 3.12 and 3.13 (Linux) and 3.12 (Windows).
+3. **Pipeline**: the whole pipeline on synthetic data (`config_ci.yaml`, about 1 min), then a quality gate
+   (`scripts/ci_quality_gate.py`) that fails the run if the F1 scores collapse. The tables appear on the
+   run's summary page and the reports and figures can be downloaded as an artifact.
+
+Same checks on your machine before pushing:
+
+```bash
+pytest -q
+python scripts/run_all.py --synthetic --config config_ci.yaml
+python scripts/ci_quality_gate.py --config config_ci.yaml
+```
+
 You can also run the stages one by one, which is useful when you change only one part:
 
 | Script                          | Stage | Main outputs                                                        |
@@ -45,8 +65,10 @@ You can also run the stages one by one, which is useful when you change only one
 | `scripts/05_evaluate.py`        | evaluation | `reports/results_summary.md`, `reports/results_*.csv`, `reports/figures/*.png` |
 | `scripts/06_compare_versions.py`| v1 vs v2 | `reports/ablation_validation.csv`, `reports/robustness_seeds.csv` (about 6 min) |
 | `scripts/07_stress_tests.py`    | phase 3: harder attacks | `reports/stress/` (frozen v2 models, about 10 min) |
+| `scripts/08_greenhouse2.py`     | phase 3: second greenhouse | `reports/greenhouse2/`, `models/greenhouse2/` (needs `data/raw/Greenhouse-2.xlsx`, about 4 min) |
 | `scripts/09_lstm.py`            | phase 3: LSTM autoencoder | `reports/lstm/`, `models/extra/lstm_autoencoder.joblib` (about 10 min) |
 | `scripts/10_alerts.py`          | phase 3: incidents, clues, alarm budget | `reports/alerts/` (needs 07 first) |
+| `scripts/11_weather.py`         | phase 3: outside weather | `reports/weather/` (downloads the weather once if `data/external/` has no copy) |
 
 `reports/results_summary.md` holds the tables ready to paste into the report.
 
@@ -56,6 +78,11 @@ You can also run the stages one by one, which is useful when you change only one
 missing (for example after a fresh `git clone`), download it from Zenodo into `data/raw/`. The column mapping
 for this file is already set in `config.yaml > data > columns`. For another file, set the columns back to `auto`
 or write the exact names.
+
+`Greenhouse-2.xlsx` (same Zenodo record, 36.7 MB, md5 `08901111dce781dbe40904292eb847fd`) goes in `data/raw/` too;
+it is only used by `scripts/08_greenhouse2.py` through `config_greenhouse2.yaml`. The outside weather
+(`data/external/weather_greenhouse1_open_meteo.csv`) is downloaded by `scripts/11_weather.py` from Open-Meteo if it
+is missing.
 
 ### On Kaggle
 
@@ -73,6 +100,9 @@ or write the exact names.
 ```
 agri-iot-anomaly/
 ├── config.yaml              every path and parameter (seed, scenarios, windows, models, threshold)
+├── config_greenhouse2.yaml  Greenhouse-2: starts from config.yaml, changes only the file, window and folders
+├── config_ci.yaml           GitHub Actions: small synthetic run (outputs in data/ci, models/ci, reports/ci)
+├── .github/workflows/ci.yml continuous integration: lint, tests, end-to-end pipeline + quality gate
 ├── requirements.txt
 ├── src/agri_anomaly/
 │   ├── data.py              load, audit, clean, resample, split
@@ -86,13 +116,14 @@ agri-iot-anomaly/
 │   ├── evaluate.py          thresholds, metrics, per scenario, stage 2, end to end
 │   ├── stress.py            phase 3: harder attacks (coordinated, dew-point preserving, radio, stealthy drift)
 │   ├── alerts.py            phase 3: incidents, plain-word clues, alarm budget, second line
+│   ├── weather.py           phase 3: outside weather (Open-Meteo) as a reference the attacker cannot touch
 │   ├── plots.py             figures for the report
 │   └── pipeline.py          the 5 stages chained (used by scripts, notebook, dashboard)
-├── scripts/                 01 … 10 + run_all.py
+├── scripts/                 01 … 11 + run_all.py
 ├── app/streamlit_app.py     dashboard
 ├── notebooks/01_quickstart.ipynb
 ├── tests/                   pytest
-├── data/{raw,processed,features}/
+├── data/{raw,processed,features,external,greenhouse2}/
 ├── models/                  saved models
 └── reports/                 audit, results tables, figures
 ```
@@ -143,7 +174,7 @@ Every choice was made on the validation period; the test period was used once fo
 ## Phase 3 (December 2026): harder attacks, LSTM autoencoder, usable alerts
 
 Run after the v2 pipeline (`rebuild_models.bat` or `scripts/run_all.py`): double-click `run_phase3.bat`, or run
-`scripts/07_stress_tests.py`, `scripts/09_lstm.py` and `scripts/10_alerts.py`. The v2 models are not retrained.
+`scripts/07_stress_tests.py` to `scripts/11_weather.py` one by one. The v2 models are not retrained.
 
 * **Stress tests** (`reports/stress/`): five harder scenarios scored by the frozen v2 models. Isolation Forest
   keeps catching dew-point-preserving attacks and spoofed radio nodes, but the virtual sensor breaks when 3 or more
@@ -161,4 +192,19 @@ Run after the v2 pipeline (`rebuild_models.bat` or `scripts/run_all.py`): double
   from 2 alerts (chosen on validation). Each incident lists its main clues in plain words (SHAP values for
   XGBoost). With Isolation Forest, false incidents fall from 22.7 to 12.0 per day on test; an alarm budget of
   1 false alarm per sensor and per day gives 1.5 false incidents per day and still covers 95 % of the attacks.
-
+* **Second greenhouse** (`reports/greenhouse2/`): Greenhouse-2 (19 sensors, the Netherlands, autumn 2020) studied
+  from 7 Oct 18:00 to 7 Nov 12:00, the only month where all sensors are heard regularly. Same settings, same
+  attack density per sensor-day, 5 placements of the attacks. Refitted on Greenhouse-2, Isolation Forest keeps
+  F1 0.71 (0.71 on Greenhouse-1) and XGBoost 0.78 (0.82). Reusing the Greenhouse-1 models works if the thresholds
+  are re-chosen on Greenhouse-2's validation period (Isolation Forest 0.72, XGBoost 0.79); with the old thresholds,
+  Isolation Forest triples its false alarms (11.6 per sensor per day against 3.6). Two sensors (AF64, AF67) sit in another
+  climate (humidity +26 %RH, no correlation with the rest): the z-score rule then flags almost every reading
+  (F1 0.57 → 0.38), and our models still give normal false alarms there but find few attacks, because each has a
+  single similar neighbour. Telling outlier / fault / falsification apart is harder (macro F1 0.82 → 0.65 refitted,
+  0.71 with the Greenhouse-1 classifier).
+* **Outside weather** (`reports/weather/`, Greenhouse-1 only): hourly Open-Meteo weather at Proefcentrum
+  Hoogstraten explains 85 % of the greenhouse temperature level out of sample, but as a reference for one sensor
+  it is about 6 times less precise than the neighbours (typical error 1.1 °C against 0.18 °C). Added as three
+  features, it lowers Isolation Forest's
+  validation F1 (−0.011 over 5 placements) and gives XGBoost +0.003 (below the +0.005 rule); it does not help
+  against colluding neighbours. Not kept (`weather` is used only by `scripts/11_weather.py`).

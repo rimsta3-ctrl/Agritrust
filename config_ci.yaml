@@ -1,0 +1,35 @@
+# =============================================================================
+#  Configuration used by GitHub Actions (.github/workflows/ci.yml) for the
+#  end-to-end smoke test: the same method as config.yaml, run on a small
+#  synthetic dataset so that the whole pipeline (data -> attacks -> features ->
+#  training -> evaluation) finishes in a few minutes without the real file.
+#  Only what changes is listed here; everything else comes from config.yaml.
+#
+#  Run it locally:  python scripts/run_all.py --synthetic --config config_ci.yaml
+#  Outputs go to data/ci, models/ci and reports/ci (ignored by git), so your
+#  real models and reports are never overwritten.
+# =============================================================================
+extends: config.yaml
+
+paths:
+  processed: data/ci/processed
+  features: data/ci/features
+  models: models/ci
+  reports: reports/ci
+
+synthetic:
+  n_sensors: 10
+  days: 24
+
+attacks:
+  events_per_scenario: {train: 8, val: 4, test: 4}
+
+models:
+  stage1:
+    isolation_forest: {n_estimators: 100}
+    autoencoder:      {epochs: 5}
+    random_forest:    {n_estimators: 50}
+    xgboost:          {n_estimators: 100}
+  stage2:
+    rf_classifier:  {n_estimators: 100}
+    xgb_classifier: {n_estimators: 100}
