@@ -1,0 +1,37 @@
+# =============================================================================
+#  Greenhouse-2 (phase 3, step 2): the same method on the second greenhouse of Zenodo 5793685.
+#  Starts from config.yaml and only lists what changes. Nothing about the method changes
+#  (features, models, settings, attack scenarios and counts are those of config.yaml):
+#  only the file, the study window and the output folders.
+#
+#  Run:  python scripts/run_all.py --config config_greenhouse2.yaml   (experiment A)
+#        python scripts/08_greenhouse2.py                              (A + B + comparison)
+# =============================================================================
+extends: config.yaml
+
+paths:
+  raw_file: data/raw/Greenhouse-2.xlsx       # 19 sensors AF49-AF67, tomato greenhouse in the Netherlands
+  processed: data/greenhouse2/processed
+  features: data/greenhouse2/features
+  models: models/greenhouse2
+  reports: reports/greenhouse2
+
+data:
+  # The file also holds summary sheets (TEMP, RSSI, SNR, HUMIDITY, START-END): read only AF49..AF67.
+  sheet_pattern: "AF\\d+"
+
+  # Study window = the only period where all 19 sensors are heard regularly (see reports/greenhouse2/data_audit.md):
+  #   start: 7 Oct 2020 18:00, reception jumps from ~60 % to ~94 % of the expected messages and the
+  #          median RSSI from -117 to -109 dBm (gateway moved or replaced); before that, two outages
+  #          (24 Aug - 6 Sep, 21 - 27 Sep) and many missing messages
+  #   end:   7 Nov 2020 12:00, reception drops again (RSSI back to -117 dBm), AF57 stops for good,
+  #          then sensors fall silent one after another until December
+  start_after: "2020-10-07 18:00:00"
+  end_before: "2020-11-07 12:00:00"
+
+attacks:
+  # Same attack DENSITY as Greenhouse-1, not the same count: Greenhouse-2 has 3.6 times fewer
+  # sensor-days (19 sensors x 31 days against 27 x 77). With Greenhouse-1's counts (25/12/12) the test
+  # period would be 18 % attacked instead of 5 %, which inflates precision and F1 and makes the two
+  # greenhouses impossible to compare. 25 x 0.28 = 7 and 12 x 0.28 = 3.4 -> 4.
+  events_per_scenario: {train: 7, val: 4, test: 4}

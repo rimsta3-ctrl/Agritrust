@@ -135,8 +135,11 @@ def standardize_columns(raw: pd.DataFrame, mapping: dict, sheet_name: str | None
     return out, found
 
 
-def load_raw(path: str | Path, mapping: dict, cache: str | Path | None = None) -> pd.DataFrame:
-    """Read .xlsx (all sheets), .csv or .parquet and return the standard long format."""
+def load_raw(path: str | Path, mapping: dict, cache: str | Path | None = None,
+             sheet_pattern: str | None = None) -> pd.DataFrame:
+    """Read .xlsx (all sheets), .csv or .parquet and return the standard long format.
+    sheet_pattern: optional regular expression; only sheets whose name matches it are read
+    (Greenhouse-2.xlsx also holds summary sheets such as TEMP, RSSI and START-END)."""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(
@@ -166,6 +169,9 @@ def load_raw(path: str | Path, mapping: dict, cache: str | Path | None = None) -
     frames, mappings = [], {}
     for name, raw in sheets.items():
         if raw.empty:
+            continue
+        if sheet_pattern and len(sheets) > 1 and not re.fullmatch(sheet_pattern, str(name)):
+            log.info("Skipping sheet '%s' (does not match %s)", name, sheet_pattern)
             continue
         try:
             frame, used = standardize_columns(raw, mapping, sheet_name=name if len(sheets) > 1 else None)

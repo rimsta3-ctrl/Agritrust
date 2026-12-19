@@ -186,3 +186,14 @@ stress:
                           levels: [0, 10, 20, 40]}
     # smaller and slower drift than v2 (v2: 0.5-2 std over 6-24 h); levels = final bias in std units
     stealthy_drift:      {category: fault, duration: [12h, 48h], levels: [0.25, 0.5, 1.0]}
+
+# -----------------------------------------------------------------------------
+# 8. WEATHER (phase 3, step 5) - outside weather as a reference the attacker cannot touch.
+#    Used only by scripts/11_weather.py (Greenhouse-1; Greenhouse-2's location is not published).
+# -----------------------------------------------------------------------------
+weather:
+  file: data/external/weather_greenhouse1_open_meteo.csv   # downloaded from Open-Meteo by 11_weather.py if missing
+  latitude: 51.47                      # Proefcentrum Hoogstraten, Meerle (Belgium): the greenhouse named in the
+  longitude: 4.80                      # dataset paper (Singh et al., Sensors 2022). Hourly ERA5-based reanalysis, UTC.
+  start: "2020-04-01"
+  end: "2020-07-31"

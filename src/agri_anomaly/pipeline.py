@@ -55,7 +55,8 @@ def prepare_data(cfg: dict, synthetic: bool = False) -> dict:
         source = "synthetic"
         log.info("Generated synthetic data: %d rows, %d sensors", len(raw), raw["sensor_id"].nunique())
     else:
-        raw = D.load_raw(resolve_path(cfg, "raw_file"), dc["columns"], cache=proc / "raw_cache.parquet")
+        raw = D.load_raw(resolve_path(cfg, "raw_file"), dc["columns"], cache=proc / "raw_cache.parquet",
+                         sheet_pattern=dc.get("sheet_pattern"))
         source = str(resolve_path(cfg, "raw_file").name)
 
     summary_full, _ = D.audit(raw, dc)
